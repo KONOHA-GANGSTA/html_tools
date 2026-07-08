@@ -5,6 +5,7 @@
 Он удаляет HTML-теги, переводит ссылки в формат [text](), сохраняет текстовое
 содержимое документа и форматирует нумерованные списки по уровням вложенности:
 1-й уровень - 1, 2, 3; 2-й - a, b, c; 3-й - i, ii, iii; затем цикл повторяется.
+Элементы, вычеркнутые через HTML, полностью удаляются из результата.
 
 Скрипт рассчитан на использование агентом: он не требует внешних зависимостей,
 принимает входной файл через CLI и печатает путь к созданному Markdown-файлу.
@@ -20,6 +21,7 @@ from pathlib import Path
 
 
 SKIP_TAGS = {"script", "style", "head", "template"}
+STRIKETHROUGH_TAGS = {"s", "strike", "del"}
 BLOCK_TAGS = {
     "address",
     "article",
@@ -78,6 +80,7 @@ VOID_TAGS = {
     "track",
     "wbr",
 }
+TABLE_SECTION_TAGS = {"tbody", "thead", "tfoot"}
 
 
 @dataclass
@@ -104,25 +107,30 @@ class TreeBuilder(HTMLParser):
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag = tag.lower()
         if self.skip_stack:
-            if tag in SKIP_TAGS:
+            if tag in SKIP_TAGS or tag in STRIKETHROUGH_TAGS:
                 self.skip_stack.append(tag)
             return
-        if tag in SKIP_TAGS:
+        attrs_dict = {key.lower(): value or "" for key, value in attrs}
+        if tag in SKIP_TAGS or tag in STRIKETHROUGH_TAGS or self._is_struck(attrs_dict):
             self.skip_stack.append(tag)
             return
 
-        node = Node(tag, {key.lower(): value or "" for key, value in attrs})
+        node = Node(tag, attrs_dict)
         self.stack[-1].children.append(node)
         if tag not in VOID_TAGS:
             self.stack.append(node)
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag = tag.lower()
-        if self.skip_stack or tag in SKIP_TAGS:
+        attrs_dict = {key.lower(): value or "" for key, value in attrs}
+        if (
+            self.skip_stack
+            or tag in SKIP_TAGS
+            or tag in STRIKETHROUGH_TAGS
+            or self._is_struck(attrs_dict)
+        ):
             return
-        self.stack[-1].children.append(
-            Node(tag, {key.lower(): value or "" for key, value in attrs})
-        )
+        self.stack[-1].children.append(Node(tag, attrs_dict))
 
     def handle_endtag(self, tag: str) -> None:
         tag = tag.lower()
@@ -140,6 +148,11 @@ class TreeBuilder(HTMLParser):
         if self.skip_stack or not data:
             return
         self.stack[-1].children.append(Node(None, text=data))
+
+    @staticmethod
+    def _is_struck(attrs: dict[str, str]) -> bool:
+        style = attrs.get("style", "").lower()
+        return bool(re.search(r"text-decoration(?:-line)?\s*:[^;]*line-through", style))
 
 
 class MarkdownRenderer:
@@ -195,21 +208,14 @@ class MarkdownRenderer:
             text = "".join(self._render_pre_text(child) for child in node.children).strip("\n")
             return [text] if text else []
 
-        if tag == "tr":
-            cells = [
-                self._normalize_inline(self._render_inline_children(child))
-                for child in node.children
-                if child.tag in {"td", "th"}
-            ]
-            return [" | ".join(cell for cell in cells if cell)]
-
         if tag == "table":
-            return [
-                line
-                for child in node.children
-                for line in self._render_block(child)
-                if line
-            ]
+            return self._render_table(node)
+
+        if tag in TABLE_SECTION_TAGS:
+            return self._render_table_rows(node)
+
+        if tag == "tr":
+            return self._render_table_row(node)
 
         if self._has_block_children(node):
             return self._render_blocks(node.children)
@@ -244,16 +250,18 @@ class MarkdownRenderer:
         prefix = f"{indent}{marker}. " if state.tag == "ol" else f"{indent}{marker} "
 
         inline_parts: list[str] = []
-        nested_lines: list[str] = []
+        child_lines: list[str] = []
         for child in node.children:
             if child.tag in {"ol", "ul"}:
-                nested_lines.extend(self._render_list(child))
+                child_lines.extend(self._render_list(child))
+            elif child.tag in {"table", "blockquote", "pre"} or self._has_block_children(child):
+                self._append_list_continuation(child_lines, self._render_block(child), depth)
             else:
                 inline_parts.append(self._render_inline_or_block_text(child))
 
         text = self._normalize_inline(" ".join(part for part in inline_parts if part))
         lines = [prefix + text if text else prefix.rstrip()]
-        lines.extend(nested_lines)
+        lines.extend(child_lines)
         return lines
 
     def _render_inline_or_block_text(self, node: Node) -> str:
@@ -274,6 +282,41 @@ class MarkdownRenderer:
             text = self._normalize_inline(self._render_inline_children(node))
             return f"[{text}]()"
         return self._render_inline_children(node)
+
+    def _render_table(self, node: Node) -> list[str]:
+        return self._render_table_rows(node)
+
+    def _render_table_rows(self, node: Node) -> list[str]:
+        lines: list[str] = []
+        for child in node.children:
+            if child.tag == "tr":
+                lines.extend(self._render_table_row(child))
+            elif child.tag in TABLE_SECTION_TAGS:
+                lines.extend(self._render_table_rows(child))
+            elif child.tag not in {"td", "th"} and self._has_table_rows(child):
+                lines.extend(self._render_table_rows(child))
+        return lines
+
+    def _render_table_row(self, node: Node) -> list[str]:
+        cells = [self._render_table_cell(child) for child in node.children if child.tag in {"td", "th"}]
+        cells = [cell for cell in cells if cell]
+        return [" | ".join(cells)] if cells else []
+
+    def _render_table_cell(self, node: Node) -> str:
+        lines = self._render_blocks(node.children) if self._has_block_children(node) else [
+            self._normalize_inline(self._render_inline_children(node))
+        ]
+        normalized_lines = [self._normalize_inline(line) for line in lines if line.strip()]
+        return "; ".join(normalized_lines)
+
+    @staticmethod
+    def _append_list_continuation(
+        target: list[str], lines: list[str], list_depth: int
+    ) -> None:
+        continuation_indent = "  " * list_depth
+        for line in lines:
+            if line:
+                target.append(f"{continuation_indent}{line}")
 
     def _render_inline_children(self, node: Node) -> str:
         return "".join(self._render_inline(child) for child in node.children)
@@ -364,6 +407,13 @@ class MarkdownRenderer:
     @staticmethod
     def _has_block_children(node: Node) -> bool:
         return any(child.tag in BLOCK_TAGS for child in node.children)
+
+    @staticmethod
+    def _has_table_rows(node: Node) -> bool:
+        return any(
+            child.tag == "tr" or MarkdownRenderer._has_table_rows(child)
+            for child in node.children
+        )
 
 
 def convert_html_to_markdown(html: str) -> str:
